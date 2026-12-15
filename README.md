@@ -115,6 +115,7 @@ The design chain is "A" and other target chains are "B", "C", etc.
 - `--af3_database_settings`: Path to AlphaFold3 database
 - `--af3_hmmer_path`: Path to HMMER
 - `--use_alphafold3_validation`: Add this flag to enable AlphaFold3-based validation. 
+- `--af3_validate_low_iptm`: Add this flag (alongside `--use_alphafold3_validation`) to *also* AF3-validate each run's best design even when it never crossed `--high_iptm_threshold`/`--high_plddt_threshold`, so you can see how these lower-confidence binders actually cofold with real AF3 instead of only ever validating designs that passed. Output goes to `low_iptm_yaml`/`low_iptm_pdb` (boltz_ph) or `low_iptm_yaml`/`low_iptm_cif` (chai_ph), and a separate `2_af3_rosetta_validation_low_iptm/` directory — no AF3-side i-pTM filtering is applied when converting these, since they already failed the internal threshold.
 
 ## Protein Hunter (Boltz Edition ⚡) 
 To use AlphaFold3 validation, make sure your AlphaFold3 Docker is installed, specify the correct AlphaFold3 directory, and turn on `--use_alphafold3_validation`.

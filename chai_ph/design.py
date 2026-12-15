@@ -204,6 +204,21 @@ def parse_args():
     af_group = parser.add_argument_group("AlphaFold Settings")
     af_group.add_argument("--use_alphafold3_validation", action="store_true", default=False)
     af_group.add_argument(
+        "--af3_validate_low_iptm",
+        action="store_true",
+        default=False,
+        help=(
+            "Also run AF3 (+ Rosetta) validation on each run's best design when "
+            "it never crossed --high_iptm_threshold/--high_plddt_threshold -- "
+            "lets you see how low-confidence binders actually cofold with real "
+            "AF3, not just the ones that passed. Requires --use_alphafold3_validation. "
+            "Output goes to low_iptm_yaml/low_iptm_cif and "
+            "2_af3_rosetta_validation_low_iptm/ (no AF3-side i-pTM filtering is "
+            "applied when converting these, since they already failed the "
+            "internal threshold)."
+        ),
+    )
+    af_group.add_argument(
         "--alphafold_dir", default=os.path.expanduser("~/alphafold3"), type=str
     )
     af_group.add_argument("--af3_docker_name", default="alphafold3_yc", type=str)

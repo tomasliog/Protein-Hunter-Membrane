@@ -133,6 +133,21 @@ def parse_args():
         type=str,
     )
     parser.add_argument("--use_alphafold3_validation", action="store_true", default=False)
+    parser.add_argument(
+        "--af3_validate_low_iptm",
+        action="store_true",
+        default=False,
+        help=(
+            "Also run AF3 (+ Rosetta) validation on each run's best design when "
+            "it never crossed --high_iptm_threshold/--high_plddt_threshold -- "
+            "lets you see how low-confidence binders actually cofold with real "
+            "AF3, not just the ones that passed. Requires --use_alphafold3_validation. "
+            "Output goes to low_iptm_yaml/low_iptm_pdb and "
+            "2_af3_rosetta_validation_low_iptm/ (no AF3-side i-pTM filtering is "
+            "applied when converting these, since they already failed the "
+            "internal threshold)."
+        ),
+    )
     parser.add_argument("--use_msa_for_af3", action="store_true")
     parser.add_argument("--work_dir", default="", type=str)
 

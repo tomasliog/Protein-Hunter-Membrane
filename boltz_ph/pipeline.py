@@ -423,6 +423,8 @@ class ProteinHunter_Boltz:
         best_pdb_filename = None
         best_cycle_idx = -1
         best_alanine_percentage = None
+        best_data_cp = None
+        any_high_iptm_saved_this_run = False
         run_metrics = {"run_id": run_id}
 
 
@@ -630,6 +632,7 @@ class ProteinHunter_Boltz:
                 )
                 best_cycle_idx = cycle + 1
                 best_alanine_percentage = alanine_percentage
+                best_data_cp = copy.deepcopy(data_cp)
 
             # 3. Log Metrics and Save PDB
             curr_plddt = float(
@@ -690,6 +693,7 @@ class ProteinHunter_Boltz:
                         f"WARNING: Exception during contact check: {e}. Saving YAML anyway."
                     )
             if save_yaml_this_design:
+                any_high_iptm_saved_this_run = True
                 # --- Define base names and directories ---
                 base_filename = f"{a.name}_run_{run_id}_cycle_{cycle + 1}"
                 
@@ -737,6 +741,53 @@ class ProteinHunter_Boltz:
                 df_row = pd.DataFrame([metrics_dict])
                 df_row.to_csv(summary_csv_path, mode='a', header=not file_exists, index=False)
                 print(f"✅ Appended high-ipTM metrics to {summary_csv_path}")
+
+        # 5. Save YAML/PDB for the best-of-run design, even if it never reached
+        # the high-ipTM threshold -- lets --af3_validate_low_iptm runs through
+        # real AF3 validation to see how these lower-confidence binders actually
+        # cofold, instead of only ever validating designs that already passed.
+        if (
+            a.af3_validate_low_iptm
+            and not any_high_iptm_saved_this_run
+            and best_structure is not None
+            and best_data_cp is not None
+            and best_alanine_percentage is not None
+            and best_alanine_percentage <= 0.20
+        ):
+            base_filename = f"{a.name}_run_{run_id}_cycle_{best_cycle_idx}"
+
+            low_iptm_yaml_dir = os.path.join(self.save_dir, "low_iptm_yaml")
+            os.makedirs(low_iptm_yaml_dir, exist_ok=True)
+            yaml_base_name = f"{base_filename}_output.yaml"
+            yaml_filename = os.path.join(low_iptm_yaml_dir, yaml_base_name)
+            with open(yaml_filename, "w") as f:
+                yaml.dump(best_data_cp, f, default_flow_style=False)
+            print(
+                f"📎 Saved run {run_id}'s best (but low-ipTM={best_iptm:.2f}) design YAML for diagnostic AF3 validation."
+            )
+
+            low_iptm_pdb_dir = os.path.join(self.save_dir, "low_iptm_pdb")
+            os.makedirs(low_iptm_pdb_dir, exist_ok=True)
+            pdb_base_name = f"{base_filename}_structure.pdb"
+            dest_pdb_path = os.path.join(low_iptm_pdb_dir, pdb_base_name)
+            shutil.copy(best_pdb_filename, dest_pdb_path)
+            print(f"📎 Copied low-ipTM diagnostic PDB to {dest_pdb_path}")
+
+            summary_csv_path = os.path.join(self.save_dir, "summary_low_iptm.csv")
+            metrics_dict = {
+                "run_id": run_id,
+                "cycle": best_cycle_idx,
+                "iptm": best_iptm,
+                "sequence": best_seq,
+                "pdb_filename": pdb_base_name,
+                "yaml_filename": yaml_base_name,
+            }
+            file_exists = os.path.isfile(summary_csv_path)
+            pd.DataFrame([metrics_dict]).to_csv(
+                summary_csv_path, mode="a", header=not file_exists, index=False
+            )
+            print(f"📎 Appended low-ipTM metrics to {summary_csv_path}")
+
         # End of cycle visualization
         if best_structure is not None and a.plot:
             plot_from_pdb(best_pdb_filename)
@@ -853,6 +904,39 @@ class ProteinHunter_Boltz:
                     target_type=target_type,
                 )
 
+        # --- Diagnostic AF3 validation of low-ipTM (best-of-run but never
+        # promoted) designs, so you can see how these actually cofold with
+        # real AF3 instead of only ever validating designs that passed. ---
+        low_iptm_yaml_dir = os.path.join(self.save_dir, "low_iptm_yaml")
+        if a.af3_validate_low_iptm and os.path.exists(low_iptm_yaml_dir):
+            print("Starting diagnostic AF3 validation of low-ipTM designs...")
+            low_iptm_success_dir = f"{self.save_dir}/2_af3_rosetta_validation_low_iptm"
+
+            # high_iptm=False: AF3's own i-pTM cutoff is NOT applied here, since
+            # these designs already failed the Boltz-internal threshold -- we
+            # want every cofolded structure converted, not just ones AF3 also
+            # happens to score highly.
+            _, _, low_af_pdb_dir, low_af_pdb_dir_apo = run_alphafold_step(
+                low_iptm_yaml_dir,
+                os.path.expanduser(a.alphafold_dir),
+                a.af3_docker_name,
+                os.path.expanduser(a.af3_database_settings),
+                os.path.expanduser(a.hmmer_path),
+                low_iptm_success_dir,
+                os.path.expanduser(a.work_dir) or os.getcwd(),
+                binder_id=self.binder_chain,
+                gpu_id=a.gpu_id,
+                high_iptm=False,
+                use_msa_for_af3=a.use_msa_for_af3,
+            )
+            if target_type == "protein" and low_af_pdb_dir is not None:
+                run_rosetta_step(
+                    low_iptm_success_dir,
+                    low_af_pdb_dir,
+                    low_af_pdb_dir_apo,
+                    binder_id=self.binder_chain,
+                    target_type=target_type,
+                )
 
     def run_pipeline(self):
         """Orchestrates the entire protein design and validation pipeline."""

@@ -70,6 +70,7 @@ def optimize_protein_design(
     max_contact_filter_retries: int = 6,
     contact_cutoff: float = 15.0,
     percent_x_fraction: float = 0.0,
+    af3_validate_low_iptm: bool = False,
 ):
 
     """
@@ -525,6 +526,7 @@ def optimize_protein_design(
 
     best_step = 0
     best = copy_prev(prev)
+    any_high_iptm_saved_this_run = False
     for step in range(n_steps):
         try:
             if alanine_bias:
@@ -594,6 +596,7 @@ def optimize_protein_design(
                     print(f"WARNING: Exception during contact check: {e}. Saving YAML anyway.")
 
             if save_yaml_this_design:
+                any_high_iptm_saved_this_run = True
                 # --- 1. Define Base Names and Dirs ---
                 # Get the main output dir (e.g., ./results/my_run_name -> ./results)
                 run_prefix_dir = os.path.dirname(str(prefix)) 
@@ -690,6 +693,77 @@ def optimize_protein_design(
         finally:
             gc.collect()
             torch.cuda.empty_cache()
+
+    # --- Diagnostic save: best-of-run design, even if it never reached the
+    # high-ipTM threshold -- lets --af3_validate_low_iptm runs see how these
+    # lower-confidence binders actually cofold with real AF3, instead of only
+    # ever validating designs that already passed. ---
+    if (
+        af3_validate_low_iptm
+        and is_binder_design
+        and not any_high_iptm_saved_this_run
+        and best.get("state") is not None
+        and "seq" in best
+    ):
+        run_prefix_dir = os.path.dirname(str(prefix))
+        run_id = os.path.basename(os.path.normpath(str(prefix)))
+        base_filename = f"{run_id}_cycle_{best_step}"
+
+        low_iptm_dir = os.path.join(run_prefix_dir, "low_iptm_yaml")
+        yaml_base_name = f"{base_filename}_output.yaml"
+        yaml_path = os.path.join(low_iptm_dir, yaml_base_name)
+        os.makedirs(low_iptm_dir, exist_ok=True)
+
+        sequences = [
+            {
+                "protein": {
+                    "id": [binder_chain],
+                    "sequence": best["seq"],
+                    "msa": "empty",
+                    "cyclic": cyclic,
+                }
+            }
+        ]
+        if binder_mode == "protein":
+            sequences.append(
+                {
+                    "protein": {
+                        "id": [target_chain],
+                        "sequence": target_seq,
+                        "msa": "empty",
+                        "cyclic": cyclic,
+                    }
+                }
+            )
+        elif binder_mode == "ligand":
+            sequences.append(
+                {"ligand": {"id": [target_chain], "smiles": target_seq}}
+            )
+
+        with open(yaml_path, "w") as f:
+            yaml.dump({"sequences": sequences}, f)
+        print(f"📎 Saved low-ipTM diagnostic YAML to {yaml_path}")
+
+        low_iptm_cif_dir = os.path.join(run_prefix_dir, "low_iptm_cif")
+        os.makedirs(low_iptm_cif_dir, exist_ok=True)
+        cif_base_name = f"{base_filename}_structure.cif"
+        dest_cif_path = os.path.join(low_iptm_cif_dir, cif_base_name)
+        shutil.copy(best["pdb"], dest_cif_path)
+        print(f"📎 Copied low-ipTM diagnostic CIF to {dest_cif_path}")
+
+        summary_csv_path = os.path.join(run_prefix_dir, "summary_low_iptm.csv")
+        metrics_to_save = {
+            "run_id": run_id,
+            "cycle": best_step,
+            "sequence": best["seq"],
+            "cif_filename": cif_base_name,
+            "yaml_filename": yaml_base_name,
+        }
+        file_exists = os.path.isfile(summary_csv_path)
+        pd.DataFrame([metrics_to_save]).to_csv(
+            summary_csv_path, mode="a", header=not file_exists, index=False
+        )
+        print(f"📎 Appended low-ipTM metrics to {summary_csv_path}")
 
     # --- SAVE SUMMARY CSV outside the run folder: summary_all_runs.csv ---
     summary_csv_path = os.path.abspath(os.path.join(os.path.dirname(str(prefix)), "summary_all_runs.csv"))
@@ -911,6 +985,7 @@ class ProteinHunter_Chai:
         self.gpu_id = args.gpu_id
         self.jobname = re.sub(r"\W+", "", self.jobname)
         self.use_alphafold3_validation = args.use_alphafold3_validation
+        self.af3_validate_low_iptm = args.af3_validate_low_iptm
         self.alphafold_dir = args.alphafold_dir
         self.af3_docker_name = args.af3_docker_name
         self.af3_database_settings = args.af3_database_settings
@@ -1107,6 +1182,7 @@ class ProteinHunter_Chai:
                 max_contact_filter_retries=self.max_contact_filter_retries,
                 contact_cutoff=self.contact_cutoff,
                 percent_x_fraction=self.percent_X / 100,
+                af3_validate_low_iptm=self.af3_validate_low_iptm,
                 **self.opts,
             )
             X.append(x)
@@ -1163,6 +1239,38 @@ class ProteinHunter_Chai:
                         success_dir,
                         af_pdb_dir,
                         af_pdb_dir_apo,
+                        binder_id=self.binder_chain,
+                        target_type=self.target_entity_type,
+                    )
+
+            # --- Diagnostic AF3 validation of low-ipTM (best-of-run but never
+            # promoted) designs, so you can see how these actually cofold with
+            # real AF3 instead of only ever validating designs that passed. ---
+            low_iptm_yaml_dir = os.path.join(prefix, "low_iptm_yaml")
+            if self.af3_validate_low_iptm and os.path.exists(low_iptm_yaml_dir) and len(os.listdir(low_iptm_yaml_dir)) > 0:
+                low_iptm_success_dir = os.path.join(prefix, "2_af3_rosetta_validation_low_iptm")
+                # high_iptm=False: AF3's own i-pTM cutoff is NOT applied here,
+                # since these designs already failed the chai-internal
+                # threshold -- we want every cofolded structure converted, not
+                # just ones AF3 also happens to score highly.
+                _, _, low_af_pdb_dir, low_af_pdb_dir_apo = run_alphafold_step(
+                    low_iptm_yaml_dir,
+                    self.alphafold_dir,
+                    self.af3_docker_name,
+                    self.af3_database_settings,
+                    self.hmmer_path,
+                    low_iptm_success_dir,
+                    os.path.expanduser(self.work_dir) or os.getcwd(),
+                    binder_id=self.binder_chain,
+                    gpu_id=self.gpu_id,
+                    high_iptm=False,
+                    use_msa_for_af3=self.use_msa_for_af3,
+                )
+                if self.target_entity_type == "protein" and low_af_pdb_dir is not None:
+                    run_rosetta_step(
+                        low_iptm_success_dir,
+                        low_af_pdb_dir,
+                        low_af_pdb_dir_apo,
                         binder_id=self.binder_chain,
                         target_type=self.target_entity_type,
                     )
